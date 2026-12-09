@@ -1,5 +1,9 @@
 import os
-from heapq import heappop, heappush
+
+try:
+    from _heapq import heappop, heappush
+except ImportError:
+    from heapq import heappop, heappush
 
 # Shortest Path Blitz solver.
 #
@@ -7,95 +11,86 @@ from heapq import heappop, heappush
 # "u v w" (0 <= w <= 10^12), then Q queries "s t". The answer for each
 # query is the exact least total weight of a directed s->t path, or -1.
 #
-# Method: group the queries by source (repeated pairs collapse), then run
-# one search per distinct source that stops as soon as every target asked
-# from that source is settled. The search is chosen per case: Dial's
-# circular bucket queue when every weight is small (with a step limit
-# that falls back to the heap search if distances turn out huge), a
+# Method: stream the ints once (map + zip over one iterator), building
+# packed adjacency (w << 15 | v; v < 25000 < 2^15) and grouping queries
+# by source. Each source runs one search that stops when every target
+# asked from it is settled: Dial's circular buckets when every weight
+# is small (with a step limit that falls back to the heap search),
 # bidirectional Dijkstra per pair when a large graph asks few targets
-# from a source, and otherwise a binary-heap Dijkstra. Edges are packed
-# into single ints (v << 40 | w; w < 2^40) in per-node lists, self-loops
-# are dropped (a non-negative self-loop can never shorten a path), and
-# heap entries are packed ints (dist << 15 | node; node < 25000 < 2^15)
-# so pushes and pops avoid tuple allocation. Distances live in one
-# reused list; only touched nodes are reset between sources, so
-# many-source cases never pay for fresh N-sized lists. All arithmetic is
-# exact Python int, so answers past 2^53 stay exact.
+# from a source, otherwise binary-heap Dijkstra. Heap keys are packed
+# ints (dist << 15 | node); relaxing edge e from a node settled at
+# distance d pushes key (d << 15) + e, which is exactly the packed key
+# of the improved distance, so the relax step needs no repacking.
+# Each search gets a fresh distance list (a C-speed fill beats
+# tracking touched nodes in Python). The Dial and bidirectional tiers
+# live in strings compiled only when a case selects them, so heap-only
+# cases never pay to compile them. All arithmetic is exact Python int,
+# so answers past 2^53 stay exact.
 
 INF = 1 << 62
-
-
-WMASK = (1 << 40) - 1
 DIAL_MAX_W = 4096
-DIAL_STEP_LIMIT = 250000
 BIDIR_MAX_TARGETS = 4
 BIDIR_MIN_N = 4000
 
 
-def _dijkstra(adj, s, targets, dist, mark, touched):
-    wmask = WMASK
+def _dijkstra(adj, s, targets):
     inf = INF
+    push = heappush
+    pop = heappop
+    dist = [inf] * len(adj)
+    mark = bytearray(len(adj))
     for t in targets:
         mark[t] = 1
     remaining = len(targets)
-    touched.clear()
     dist[s] = 0
-    touched.append(s)
     heap = [s]
-    push = heappush
-    pop = heappop
     while heap:
         key = pop(heap)
         d = key >> 15
         u = key & 32767
-        if d != dist[u]:
-            continue
-        if mark[u]:
-            remaining -= 1
-            if remaining == 0:
-                break
-        for e in adj[u]:
-            v = e >> 40
-            nd = d + (e & wmask)
-            if nd < dist[v]:
-                if dist[v] == inf:
-                    touched.append(v)
-                dist[v] = nd
-                push(heap, (nd << 15) | v)
-    for t in targets:
-        mark[t] = 0
+        if d == dist[u]:
+            if mark[u]:
+                remaining -= 1
+                if remaining == 0:
+                    break
+            d15 = d << 15
+            for e in adj[u]:
+                key2 = d15 + e
+                v = e & 32767
+                nd = key2 >> 15
+                if nd < dist[v]:
+                    dist[v] = nd
+                    push(heap, key2)
+    return dist
 
 
-def _dial(adj, s, targets, dist, mark, touched, maxw):
-    # Dial's algorithm: circular buckets of width maxw + 1. Distances in
-    # the frontier span at most maxw, so bucket (dist % (maxw + 1)) is
-    # unambiguous. Returns False if the empty-bucket advance runs too
-    # long (a case whose distances are huge despite small weights); the
-    # caller then resets and falls back to the heap search.
-    wmask = WMASK
+_DIAL_SRC = """
+def _dial(adj, s, targets, maxw):
     inf = INF
     size = maxw + 1
     buckets = [[] for _ in range(size)]
+    dist = [inf] * len(adj)
+    mark = bytearray(len(adj))
     for t in targets:
         mark[t] = 1
     remaining = len(targets)
-    touched.clear()
     dist[s] = 0
-    touched.append(s)
     buckets[0].append(s)
     inq = 1
     curd = 0
+    bi = 0
     steps = 0
     while inq:
-        b = buckets[curd % size]
+        b = buckets[bi]
         while not b:
             curd += 1
+            bi += 1
+            if bi == size:
+                bi = 0
             steps += 1
-            if steps > DIAL_STEP_LIMIT:
-                for t in targets:
-                    mark[t] = 0
-                return False
-            b = buckets[curd % size]
+            if steps > 250000:
+                return None
+            b = buckets[bi]
         while b:
             u = b.pop()
             inq -= 1
@@ -106,30 +101,28 @@ def _dial(adj, s, targets, dist, mark, touched, maxw):
                 if remaining == 0:
                     break
             for e in adj[u]:
-                v = e >> 40
-                nd = curd + (e & wmask)
+                v = e & 32767
+                w = e >> 15
+                nd = curd + w
                 if nd < dist[v]:
-                    if dist[v] == inf:
-                        touched.append(v)
                     dist[v] = nd
-                    buckets[nd % size].append(v)
+                    nb = bi + w
+                    if nb >= size:
+                        nb -= size
+                    buckets[nb].append(v)
                     inq += 1
         if remaining == 0:
             break
         curd += 1
+        bi += 1
+        if bi == size:
+            bi = 0
         steps += 1
-    for t in targets:
-        mark[t] = 0
-    return True
+    return dist
+"""
 
-
+_BIDIR_SRC = """
 def _bidir(adj, radj, s, t, df, db):
-    # Bidirectional Dijkstra for one pair; exact with the standard
-    # stopping rule (forward top + backward top >= best meeting total).
-    # Meeting totals are checked both when a node is settled and when
-    # it is first reached from the other side, which the stopping rule
-    # needs with zero-weight edges in play.
-    wmask = WMASK
     inf = INF
     push = heappush
     pop = heappop
@@ -155,14 +148,16 @@ def _bidir(adj, radj, s, t, df, db):
                 continue
             if db[u] != inf and d + db[u] < mu:
                 mu = d + db[u]
+            d15 = d << 15
             for e in adj[u]:
-                v = e >> 40
-                nd = d + (e & wmask)
+                key2 = d15 + e
+                v = e & 32767
+                nd = key2 >> 15
                 if nd < df[v]:
                     if df[v] == inf:
                         tf.append(v)
                     df[v] = nd
-                    push(hf, (nd << 15) | v)
+                    push(hf, key2)
                     if db[v] != inf and nd + db[v] < mu:
                         mu = nd + db[v]
         else:
@@ -173,14 +168,16 @@ def _bidir(adj, radj, s, t, df, db):
                 continue
             if df[u] != inf and d + df[u] < mu:
                 mu = d + df[u]
+            d15 = d << 15
             for e in radj[u]:
-                v = e >> 40
-                nd = d + (e & wmask)
+                key2 = d15 + e
+                v = e & 32767
+                nd = key2 >> 15
                 if nd < db[v]:
                     if db[v] == inf:
                         tb.append(v)
                     db[v] = nd
-                    push(hb, (nd << 15) | v)
+                    push(hb, key2)
                     if df[v] != inf and nd + df[v] < mu:
                         mu = nd + df[v]
     for u in tf:
@@ -188,20 +185,30 @@ def _bidir(adj, radj, s, t, df, db):
     for u in tb:
         db[u] = inf
     return mu
+"""
 
 
-def solve(nums):
-    n = nums[0]
-    m = nums[1]
-    q = nums[2]
+def solve(data):
+    it = map(int, data.split())
+    n = next(it)
+    m = next(it)
+    q = next(it)
     answers = [-1] * q
-
-    # Group queries by source: source -> {target: [query indices]}.
-    # s == t is 0 by definition and needs no search.
+    adj = [[] for _ in range(n)]
+    maxw = 0
+    cnt = 0
+    if m:
+        for u, v, w in zip(it, it, it):
+            if u != v:
+                adj[u].append((w << 15) | v)
+                if w > maxw:
+                    maxw = w
+            cnt += 1
+            if cnt == m:
+                break
     by_source = {}
-    base = 3 + 3 * m
     bget = by_source.get
-    for i, (s, t) in enumerate(zip(nums[base::2], nums[base + 1::2])):
+    for i, (s, t) in enumerate(zip(it, it)):
         if s == t:
             answers[i] = 0
         else:
@@ -214,23 +221,13 @@ def solve(nums):
                     tgt[t] = [i]
                 else:
                     lst.append(i)
-
     if m == 0 or not by_source:
         return answers
 
-    # Packed adjacency; drop self-loops. Sliced zip beats index arithmetic.
-    adj = [[] for _ in range(n)]
-    maxw = 0
-    for u, v, w in zip(nums[3:base:3], nums[4:base:3], nums[5:base:3]):
-        if u != v:
-            adj[u].append((v << 40) | w)
-            if w > maxw:
-                maxw = w
-
-    dist = [INF] * n
-    mark = bytearray(n)
-    touched = []
+    inf = INF
     use_dial = maxw <= DIAL_MAX_W
+    dial = None
+    bidir = None
     radj = None
     df = None
     db = None
@@ -239,36 +236,36 @@ def solve(nums):
         if not adj[s]:
             continue
         if not use_dial and n >= BIDIR_MIN_N and len(targets) <= BIDIR_MAX_TARGETS:
-            # Few targets on a large graph: meeting in the middle beats
-            # settling the whole reach from s for each source.
-            if radj is None:
+            if bidir is None:
                 radj = [[] for _ in range(n)]
-                for u, v, w in zip(nums[3:base:3], nums[4:base:3], nums[5:base:3]):
-                    if u != v:
-                        radj[v].append((u << 40) | w)
-                df = [INF] * n
-                db = [INF] * n
+                for u in range(n):
+                    for e in adj[u]:
+                        radj[e & 32767].append((e & ~32767) | u)
+                exec(_BIDIR_SRC, globals())
+                bidir = globals()["_bidir"]
+                df = [inf] * n
+                db = [inf] * n
             for t, idxs in targets.items():
                 if radj[t]:
-                    mu = _bidir(adj, radj, s, t, df, db)
-                    if mu != INF:
+                    mu = bidir(adj, radj, s, t, df, db)
+                    if mu != inf:
                         for i in idxs:
                             answers[i] = mu
             continue
-        if use_dial and not _dial(adj, s, targets, dist, mark, touched, maxw):
-            for u in touched:
-                dist[u] = INF
-            _dijkstra(adj, s, targets, dist, mark, touched)
-        elif not use_dial:
-            _dijkstra(adj, s, targets, dist, mark, touched)
+        if use_dial:
+            if dial is None:
+                exec(_DIAL_SRC, globals())
+                dial = globals()["_dial"]
+            dist = dial(adj, s, targets, maxw)
+            if dist is None:
+                dist = _dijkstra(adj, s, targets)
+        else:
+            dist = _dijkstra(adj, s, targets)
         for t, idxs in targets.items():
             dt = dist[t]
-            if dt != INF:
+            if dt != inf:
                 for i in idxs:
                     answers[i] = dt
-        for u in touched:
-            dist[u] = INF
-
     return answers
 
 
@@ -279,10 +276,9 @@ def main():
     name = names[0]
     with open(indir + "/" + name, "rb") as f:
         data = f.read()
-    nums = list(map(int, data.split()))
     out = []
-    if nums:
-        out = [str(a) for a in solve(nums)]
+    if data:
+        out = [str(a) for a in solve(data)]
     os.makedirs(outdir, exist_ok=True)
     stem = name[:-3] if name.endswith(".in") else name
     with open(outdir + "/" + stem + ".out", "w") as f:
