@@ -7,34 +7,20 @@ try:
 except ImportError:
     import os as _os
 
-
-# Shortest Path Blitz solver v17: packed-key Dijkstra tiers.
-# C JSON scanner parse, identity stale check, pending-key
-# heappushpop merge with in-place pend settle, chain settle
-# in place when outdegree-1 density pays, sink sentinel.
-# Lazy tiers compiled per branch: tiny, Dial, bidir,
-# contraction, reuse. No adjacency sort (measured wash).
-
 INF = 1 << 62
 INFKEY = INF << 15
+_TRANS = bytes.maketrans(b" \n", b",,")
+_CACHE = {}
 
 
-class _ScanCtx:
+class _JCtx:
     object_hook = None
-    parse_int = int
     parse_float = float
+    parse_int = int
     parse_constant = None
     strict = True
     object_pairs_hook = None
     memo = {}
-
-
-_TABLE = bytes.maketrans(b" \n", b",,")
-
-
-def _load_heapq():
-    global heappop, heappush, heappushpop, heapify
-    from _heapq import heappop, heappush, heappushpop, heapify
 
 
 def _parse(data):
@@ -42,260 +28,118 @@ def _parse(data):
         return list(map(int, data.split()))
     try:
         from _json import make_scanner
-        raw = bytearray(b"[")
-        raw += data.translate(_TABLE)
-        if raw.endswith(b","):
-            raw += b"0]"
+
+        tr = data.translate(_TRANS)
+        if tr.endswith(b","):
+            buf = b"[" + tr + b"0]"
         else:
-            raw += b"]"
-        return make_scanner(_ScanCtx())(raw.decode(), 0)[0]
+            buf = b"[" + tr + b"]"
+        ctx = _JCtx()
+        ctx.memo = {}
+        nums, _end = make_scanner(ctx)(buf.decode(), 0)
+        return nums
     except Exception:
         return list(map(int, data.split()))
 
 
-def _group(nums, base, q, answers, dict_mode):
-    by_source = {}
-    if dict_mode:
-        bget = by_source.get
-        for i, (s, t) in enumerate(zip(nums[base::2], nums[base + 1::2])):
-            tgt = bget(s)
-            if tgt is None:
-                by_source[s] = {t: [i]}
-            else:
-                lst = tgt.get(t)
-                if lst is None:
-                    tgt[t] = [i]
-                else:
-                    lst.append(i)
-    else:
-        sset = by_source.setdefault
-        [sset(s, []).append((t, i)) for i, (s, t) in
-         enumerate(zip(nums[base::2], nums[base + 1::2]))]
-    return by_source
-
-
-_WALK_E_SRC = '''
-def _walk_e(adj, single, indeg, s, targets, sinks):
-    push = heappush; pop = heappop; pp = heappushpop
-    infk = INFKEY
-    dk = [infk] * len(adj)
-    mark = bytearray(len(adj))
-    for t in targets:
-        mark[t] = 1
-    for v in sinks:
-        if not mark[v]:
-            dk[v] = -1
-    remaining = len(targets)
-    dk[s] = s
-    heap = [infk]
-    key = s
-    stack = []
-    sapp = stack.append
-    while True:
-        u = key & 32767
-        if key is dk[u]:
-            pend = None
-            while True:
-                if mark[u]:
-                    remaining -= 1
-                    if remaining == 0:
-                        return dk
-                d15 = key - u
-                e = single[u]
-                if e >= 0:
-                    v = e & 32767
-                    key2 = d15 + e
-                    if key2 < dk[v]:
-                        dk[v] = key2
-                        u = v
-                        key = key2
-                        continue
-                    if stack:
-                        key = stack.pop()
-                        u = key & 32767
-                        continue
-                    break
-                for e in adj[u]:
-                    key2 = d15 + e
-                    v = e & 32767
-                    if key2 < dk[v]:
-                        dk[v] = key2
-                        if indeg[v] == 1:
-                            sapp(key2)
-                        elif pend is None or key2 < pend:
-                            if pend is not None:
-                                push(heap, pend)
-                            pend = key2
-                        else:
-                            push(heap, key2)
-                if stack:
-                    key = stack.pop()
-                    u = key & 32767
-                    continue
-                if pend is not None and pend <= heap[0]:
-                    key = pend
-                    pend = None
-                    u = key & 32767
-                    continue
-                break
-            if pend is not None:
-                key = pp(heap, pend)
-                continue
-        key = pop(heap)
-        if key is infk:
-            break
-    return dk
-'''
-
-
-def _get_walk(mode):
-    name = "_walk_" + mode
-    fn = globals().get(name)
-    if fn is None:
-        exec(globals()["_WALK_" + mode.upper() + "_SRC"], globals())
-        fn = globals()[name]
-    return fn
-
-
-def _ext(nums, n, m, q, base, answers, maxw, dict_mode, adj=None,
-         indeg=None, by_source=None, pushable=None, single=None):
-    if "_walk" not in globals():
-        globals()["_walk"] = _get_walk("chain")
-    exec(_EXT_SRC, globals())
-    return globals()["_solve_ext"](nums, n, m, q, base, answers, maxw,
-                                   dict_mode, adj, indeg, by_source,
-                                   pushable, single)
-
-
-def solve(data):
-    nums = _parse(data)
-    n = nums[0]
-    m = nums[1]
-    q = nums[2]
-    base = 3 + 3 * m
+def _group(nums, base, q, dict_mode):
     answers = [-1] * q
-    if len(data) < 8192 and n <= 256:
-        if "_solve_tiny" not in globals():
-            exec(_TINY_SRC, globals())
-        tiny = globals()["_solve_tiny"](nums, n, m, q, base, answers)
-        if tiny is not None:
-            return tiny
-    _load_heapq()
-    ws = nums[5:base:3]
-    maxw = max(ws) if m else 0
-    dict_mode = q > 20000
-    if m and maxw <= 4096 and m >= 15000:
-        return _ext(nums, n, m, q, base, answers, maxw, dict_mode)
-    adj = [[] for _ in range(n)]
-    indeg = [0] * n
-    for u, v, w in zip(nums[3:base:3], nums[4:base:3], ws):
-        adj[u].append((w << 15) | v)
-        indeg[v] += 1
-    by_source = _group(nums, base, q, answers, dict_mode)
-    if m == 0:
-        for s, lst in by_source.items():
-            if dict_mode:
-                idxs = lst.get(s)
-                if idxs:
-                    for i in idxs:
-                        answers[i] = 0
-            else:
-                for t, i in lst:
-                    if t == s:
-                        answers[i] = 0
-        return answers
-    if not by_source:
-        return answers
-    if len(by_source) > 32:
-        return _ext(nums, n, m, q, base, answers, maxw, dict_mode, adj,
-                    indeg, by_source)
-    if n >= 4000:
-        for s, lst in by_source.items():
-            if not adj[s]:
-                continue
-            if len(lst) <= 8:
-                few = True
-            elif dict_mode:
-                few = False
-            else:
-                few = len({t for t, i in lst}) <= 8
-            if few:
-                return _ext(nums, n, m, q, base, answers, maxw, dict_mode,
-                            adj, indeg, by_source)
-    single = [-1] * n
-    sinks = []
-    cnt_chain = 0
-    out1 = 0
-    indeg1 = 0
-    for i, au in enumerate(adj):
-        if indeg[i] == 1:
-            indeg1 += 1
-        if au:
-            if len(au) == 1:
-                out1 += 1
-                e = au[0]
-                if indeg[e & 32767] == 1:
-                    single[i] = e
-                if indeg[i] > 1:
-                    cnt_chain += 1
-        else:
-            sinks.append(i)
-    if cnt_chain > 3000 and m >= 20000:
-        return _ext(nums, n, m, q, base, answers, maxw, dict_mode, adj,
-                    indeg, by_source, None, single)
-    infk = INFKEY
-    if len(sinks) * len(by_source) > 200000:
-        sinks = []
-    if indeg1 * 10 >= n * 4:
-        walk = _get_walk("e")
-    elif out1 * 10 >= n * 3:
-        walk = _get_walk("chain")
+    by = {}
+    ss = nums[base::2]
+    ts = nums[base + 1::2]
+    if dict_mode:
+        [by.setdefault(s, {}).setdefault(t, []).append(i) for s, t, i in zip(ss, ts, range(q))]
     else:
-        walk = _get_walk("ns")
-    for s, lst in by_source.items():
-        if not adj[s]:
-            if dict_mode:
-                idxs = lst.get(s)
-                if idxs:
-                    for i in idxs:
-                        answers[i] = 0
-            else:
-                for t, i in lst:
-                    if t == s:
-                        answers[i] = 0
-            continue
-        targets = lst if dict_mode else {t for t, i in lst}
-        dk = walk(adj, single, indeg, s, targets, sinks)
+        [by.setdefault(s, []).append((t, i)) for s, t, i in zip(ss, ts, range(q))]
+    return answers, by
+
+
+def _tiny(nums, n, m, q, base, by, answers, dict_mode):
+    if len(by) * n * n > 4000000:
+        return None
+    adj = [[] for _ in range(n)]
+    for u, v, w in zip(nums[3:base:3], nums[4:base:3], nums[5:base:3]):
+        adj[u].append((v, w))
+    for s, payload in by.items():
         if dict_mode:
-            for t, idxs in lst.items():
-                dt = dk[t]
-                if dt != infk:
-                    dt >>= 15
+            targets = payload
+        else:
+            targets = {t for t, _i in payload}
+        dist = [INF] * n
+        dist[s] = 0
+        done = [INF] * n
+        remaining = len(targets)
+        while remaining:
+            d = min(dist)
+            if d == INF:
+                break
+            u = dist.index(d)
+            dist[u] = INF
+            done[u] = d
+            if u in targets:
+                remaining -= 1
+                if remaining == 0:
+                    break
+            for v, w in adj[u]:
+                if done[v] == INF:
+                    nd = d + w
+                    if nd < dist[v]:
+                        dist[v] = nd
+        if dict_mode:
+            for t, idxs in payload.items():
+                dt = done[t]
+                if dt != INF:
                     for i in idxs:
                         answers[i] = dt
-        elif len(lst) >= 4 * len(targets) and len(lst) > 64:
-            dmap = {}
-            for t in targets:
-                dt = dk[t]
-                dmap[t] = dt >> 15 if dt != infk else -1
-            for t, i in lst:
-                answers[i] = dmap[t]
         else:
-            for t, i in lst:
-                dt = dk[t]
-                if dt != infk:
-                    answers[i] = dt >> 15
+            for t, i in payload:
+                dt = done[t]
+                if dt != INF:
+                    answers[i] = dt
     return answers
 
 
-_WALK_CHAIN_SRC = """
-def _walk_chain(adj, single, indeg, s, targets, sinks):
-    push = heappush
-    pop = heappop
-    pp = heappushpop
-    infk = INFKEY
-    dk = [infk] * len(adj)
-    mark = bytearray(len(adj))
+def _extract(answers, payload, targets, dk, dict_mode):
+    if dict_mode:
+        for t, idxs in payload.items():
+            dt = dk[t]
+            if dt != INFKEY:
+                val = dt >> 15
+                for i in idxs:
+                    answers[i] = val
+    elif len(payload) >= 4 * len(targets) and len(payload) > 64:
+        dmap = {}
+        for t in targets:
+            dt = dk[t]
+            dmap[t] = dt >> 15 if dt != INFKEY else -1
+        for t, i in payload:
+            answers[i] = dmap[t]
+    else:
+        for t, i in payload:
+            dt = dk[t]
+            if dt != INFKEY:
+                answers[i] = dt >> 15
+
+
+def _noedge(answers, payload, s, dict_mode):
+    if dict_mode:
+        idxs = payload.get(s)
+        if idxs:
+            for i in idxs:
+                answers[i] = 0
+    else:
+        for t, i in payload:
+            if t == s:
+                answers[i] = 0
+
+
+_WALK_NS_SRC = """
+from _heapq import heappop, heappush, heappushpop
+
+
+def walk(adj, single, indeg, s, targets, sinks, n):
+    dk = [INFKEY] * n
+    mark = bytearray(n)
     for t in targets:
         mark[t] = 1
     for v in sinks:
@@ -303,12 +147,67 @@ def _walk_chain(adj, single, indeg, s, targets, sinks):
             dk[v] = -1
     remaining = len(targets)
     dk[s] = s
-    heap = [infk]
+    heap = [INFKEY]
     key = s
+    pend = None
+    push = heappush
+    pop = heappop
+    pushpop = heappushpop
     while True:
         u = key & 32767
         if key is dk[u]:
-            pend = None
+            if mark[u]:
+                remaining -= 1
+                if remaining == 0:
+                    return dk
+            d15 = key - u
+            for e in adj[u]:
+                v = e & 32767
+                key2 = d15 + e
+                if key2 < dk[v]:
+                    dk[v] = key2
+                    if pend is None or key2 < pend:
+                        if pend is not None:
+                            push(heap, pend)
+                        pend = key2
+                    else:
+                        push(heap, key2)
+            if pend is not None:
+                if pend <= heap[0]:
+                    key = pend
+                    pend = None
+                    continue
+                key = pushpop(heap, pend)
+                pend = None
+                continue
+        key = pop(heap)
+        if key is INFKEY:
+            return dk
+"""
+
+_WALK_CHAIN_SRC = """
+from _heapq import heappop, heappush, heappushpop
+
+
+def walk(adj, single, indeg, s, targets, sinks, n):
+    dk = [INFKEY] * n
+    mark = bytearray(n)
+    for t in targets:
+        mark[t] = 1
+    for v in sinks:
+        if not mark[v]:
+            dk[v] = -1
+    remaining = len(targets)
+    dk[s] = s
+    heap = [INFKEY]
+    key = s
+    pend = None
+    push = heappush
+    pop = heappop
+    pushpop = heappushpop
+    while True:
+        u = key & 32767
+        if key is dk[u]:
             while True:
                 if mark[u]:
                     remaining -= 1
@@ -326,8 +225,8 @@ def _walk_chain(adj, single, indeg, s, targets, sinks):
                         continue
                     break
                 for e in adj[u]:
-                    key2 = d15 + e
                     v = e & 32767
+                    key2 = d15 + e
                     if key2 < dk[v]:
                         dk[v] = key2
                         if pend is None or key2 < pend:
@@ -338,22 +237,25 @@ def _walk_chain(adj, single, indeg, s, targets, sinks):
                             push(heap, key2)
                 break
             if pend is not None:
-                key = pp(heap, pend)
+                if pend <= heap[0]:
+                    key = pend
+                    pend = None
+                    continue
+                key = pushpop(heap, pend)
+                pend = None
                 continue
         key = pop(heap)
-        if key is infk:
-            break
-    return dk
+        if key is INFKEY:
+            return dk
 """
 
-_WALK_NS_SRC = """
-def _walk_ns(adj, single, indeg, s, targets, sinks):
-    push = heappush
-    pop = heappop
-    pp = heappushpop
-    infk = INFKEY
-    dk = [infk] * len(adj)
-    mark = bytearray(len(adj))
+_WALK_E_SRC = """
+from _heapq import heappop, heappush, heappushpop
+
+
+def walk(adj, single, indeg, s, targets, sinks, n):
+    dk = [INFKEY] * n
+    mark = bytearray(n)
     for t in targets:
         mark[t] = 1
     for v in sinks:
@@ -361,375 +263,18 @@ def _walk_ns(adj, single, indeg, s, targets, sinks):
             dk[v] = -1
     remaining = len(targets)
     dk[s] = s
-    heap = [infk]
+    heap = [INFKEY]
     key = s
+    pend = None
+    stack = []
+    push = heappush
+    pop = heappop
+    pushpop = heappushpop
     while True:
         u = key & 32767
         if key is dk[u]:
-            pend = None
-            if mark[u]:
-                remaining -= 1
-                if remaining == 0:
-                    return dk
-            d15 = key - u
-            for e in adj[u]:
-                key2 = d15 + e
-                v = e & 32767
-                if key2 < dk[v]:
-                    dk[v] = key2
-                    if pend is None or key2 < pend:
-                        if pend is not None:
-                            push(heap, pend)
-                        pend = key2
-                    else:
-                        push(heap, key2)
-            if pend is not None:
-                key = pp(heap, pend)
-                continue
-        key = pop(heap)
-        if key is infk:
-            break
-    return dk
-"""
-
-_TINY_SRC = """
-def _solve_tiny(nums, n, m, q, base, answers):
-    adj = [[] for _ in range(n)]
-    for u, v, w in zip(nums[3:base:3], nums[4:base:3], nums[5:base:3]):
-        adj[u].append((w << 15) | v)
-    by_source = _group(nums, base, q, answers, False)
-    if len(by_source) * n * n > 4000000:
-        return None
-    for s, lst in by_source.items():
-        targets = {t for t, i in lst}
-        dist = [INF] * n
-        ans = [INF] * n
-        dist[s] = 0
-        rem = len(targets)
-        for _ in range(n):
-            du = min(dist)
-            if du == INF:
-                break
-            u = dist.index(du)
-            dist[u] = INF
-            ans[u] = du
-            if u in targets:
-                rem -= 1
-                if rem == 0:
-                    break
-            for e in adj[u]:
-                nd = du + (e >> 15)
-                v = e & 32767
-                if nd < dist[v] and nd < ans[v]:
-                    dist[v] = nd
-        for t, i in lst:
-            if ans[t] != INF:
-                answers[i] = ans[t]
-    return answers
-"""
-
-_EXT_SRC = """
-def _solve_ext(nums, n, m, q, base, answers, maxw, dict_mode, adj=None,
-               indeg=None, by_source=None, pushable=None, single=None):
-    inf = INF
-    infk = INFKEY
-    if adj is None:
-        adj = [[] for _ in range(n)]
-        if maxw <= 4096:
-            for u, v, w in zip(nums[3:base:3], nums[4:base:3], nums[5:base:3]):
-                adj[u].append((w << 15) | v)
-        else:
-            indeg = [0] * n
-            for u, v, w in zip(nums[3:base:3], nums[4:base:3], nums[5:base:3]):
-                adj[u].append((w << 15) | v)
-                indeg[v] += 1
-        by_source = _group(nums, base, q, answers, dict_mode)
-        if m == 0 or not by_source:
-            return answers
-    use_dial = maxw <= 4096 and len(by_source) <= 64
-    contract = None
-    if not use_dial and m >= 20000 and len(by_source) <= 64:
-        if indeg is None:
-            indeg = [0] * n
-            for u, v, w in zip(nums[3:base:3], nums[4:base:3], nums[5:base:3]):
-                if u != v:
-                    indeg[v] += 1
-        exec(_CONTRACT_SRC, globals())
-        contract = globals()["_contract_gate"](adj, indeg, n)
-    dial = None
-    dial_buckets = None
-    bidir = None
-    radj = None
-    dfk = None
-    dbk = None
-    reuse = len(by_source) > 32
-    sinks = None
-    stamp = 0
-    dk_r = None
-    mark_r = None
-    touched = None
-    for s, lst in by_source.items():
-        if not adj[s]:
-            if dict_mode:
-                idxs = lst.get(s)
-                if idxs:
-                    for i in idxs:
-                        answers[i] = 0
-            else:
-                for t, i in lst:
-                    if t == s:
-                        answers[i] = 0
-            continue
-        if dict_mode:
-            targets = lst
-        else:
-            targets = {t for t, i in lst}
-        if use_dial:
-            if dial is None:
-                exec(_DIAL_SRC, globals())
-                dial = globals()["_dial"]
-                dial_buckets = [[] for _ in range(maxw + 1)]
-            dk = dial(adj, s, targets, maxw, dial_buckets)
-        elif len(targets) <= 8 and n >= 4000 and contract is None:
-            if bidir is None:
-                exec(_BIDIR_SRC, globals())
-                bidir = globals()["_bidir"]
-                radj = globals()["_build_radj"](adj, n)
-                dfk = [infk] * n
-                dbk = [infk] * n
-            if dict_mode:
-                tmap = lst
-            else:
-                tmap = {}
-                for t, i in lst:
-                    tl = tmap.get(t)
-                    if tl is None:
-                        tmap[t] = [i]
-                    else:
-                        tl.append(i)
-            for t, idxs in tmap.items():
-                if radj[t] or t == s:
-                    mu = bidir(adj, radj, s, t, dfk, dbk)
-                    if mu != inf:
-                        for i in idxs:
-                            answers[i] = mu
-            continue
-        elif contract is not None:
-            if sinks is None:
-                sinks = [i for i, au in enumerate(adj) if not au]
-            (cadj, csingle, cpush, internal, seg_head, seg_pref, seg_exit,
-             seg_exit_pref, seg_cyc, seg_id, entries) = contract
-            if internal[s] and seg_head[s] == -1:
-                if pushable is None:
-                    pushable = bytearray(n)
-                    sinks = []
-                    for i, au in enumerate(adj):
-                        if au:
-                            pushable[i] = 1
-                        else:
-                            sinks.append(i)
-                if single is None:
-                    single = [au[0] if len(au) == 1 and indeg[au[0] & 32767] == 1 else -1
-                              for au in adj]
-                dk = _walk(adj, single, indeg, s, targets, sinks)
-            else:
-                dk = globals()["_search_contracted"](
-                    cadj, csingle, cpush, internal, seg_head, seg_pref,
-                    seg_exit, seg_exit_pref, seg_cyc, seg_id, entries, s,
-                    targets)
-        else:
-            if pushable is None:
-                pushable = bytearray(n)
-                sinks = []
-                for i, au in enumerate(adj):
-                    if au:
-                        pushable[i] = 1
-                    else:
-                        sinks.append(i)
-            if single is None:
-                if indeg is None:
-                    indeg = [0] * n
-                    for u, v, w in zip(nums[3:base:3], nums[4:base:3], nums[5:base:3]):
-                        if u != v:
-                            indeg[v] += 1
-                single = [au[0] if len(au) == 1 and indeg[au[0] & 32767] == 1 else -1
-                          for au in adj]
-            if reuse:
-                if dk_r is None:
-                    exec(_REUSE_SRC, globals())
-                    dk_r = [infk] * n
-                    mark_r = [0] * n
-                    touched = []
-                stamp += 1
-                dk = globals()["_walk_reuse"](adj, single, s, targets,
-                                              pushable, dk_r, mark_r, stamp,
-                                              touched)
-            else:
-                dk = _walk(adj, single, indeg, s, targets, sinks)
-        if dict_mode:
-            for t, idxs in lst.items():
-                dt = dk[t]
-                if dt != infk:
-                    dt >>= 15
-                    for i in idxs:
-                        answers[i] = dt
-        elif len(lst) >= 4 * len(targets) and len(lst) > 64:
-            dmap = {}
-            for t in targets:
-                dt = dk[t]
-                dmap[t] = dt >> 15 if dt != infk else -1
-            for t, i in lst:
-                answers[i] = dmap[t]
-        else:
-            for t, i in lst:
-                dt = dk[t]
-                if dt != infk:
-                    answers[i] = dt >> 15
-        if reuse and touched:
-            for v in touched:
-                dk_r[v] = infk
-            touched.clear()
-    return answers
-"""
-
-_DIAL_SRC = """
-def _dial(adj, s, targets, maxw, buckets):
-    infk = INFKEY
-    size = maxw + 1
-    dk = [infk] * len(adj)
-    mark = bytearray(len(adj))
-    for t in targets:
-        mark[t] = 1
-    remaining = len(targets)
-    dk[s] = s
-    buckets[0].append(s)
-    live = [0]
-    push = heappush
-    pop = heappop
-    while live:
-        curd = pop(live)
-        b = buckets[curd % size]
-        curk = curd << 15
-        while b:
-            u = b.pop()
-            if dk[u] != curk | u:
-                continue
-            if mark[u]:
-                remaining -= 1
-                if remaining == 0:
-                    for bb in buckets:
-                        bb.clear()
-                    return dk
-            for e in adj[u]:
-                key2 = curk + e
-                v = e & 32767
-                if key2 < dk[v]:
-                    dk[v] = key2
-                    nd = key2 >> 15
-                    nb = buckets[nd % size]
-                    if not nb:
-                        push(live, nd)
-                    nb.append(v)
-    return dk
-"""
-
-_BIDIR_SRC = """
-def _bidir(adj, radj, s, t, dfk, dbk):
-    infk = INFKEY
-    push = heappush
-    pop = heappop
-    tf = []
-    tb = []
-    dfk[s] = s
-    tf.append(s)
-    dbk[t] = t
-    tb.append(t)
-    hf = [s]
-    hb = [t]
-    mu = INF
-    while hf and hb:
-        topf = hf[0] >> 15
-        topb = hb[0] >> 15
-        if topf + topb >= mu:
-            break
-        if topf <= topb:
-            key = pop(hf)
-            u = key & 32767
-            if key is not dfk[u]:
-                continue
-            if dbk[u] != infk:
-                cand = (key >> 15) + (dbk[u] >> 15)
-                if cand < mu:
-                    mu = cand
-            d15 = key - u
-            for e in adj[u]:
-                key2 = d15 + e
-                v = e & 32767
-                if key2 < dfk[v]:
-                    if dfk[v] == infk:
-                        tf.append(v)
-                    dfk[v] = key2
-                    push(hf, key2)
-                    if dbk[v] != infk:
-                        cand = (key2 >> 15) + (dbk[v] >> 15)
-                        if cand < mu:
-                            mu = cand
-        else:
-            key = pop(hb)
-            u = key & 32767
-            if key is not dbk[u]:
-                continue
-            if dfk[u] != infk:
-                cand = (key >> 15) + (dfk[u] >> 15)
-                if cand < mu:
-                    mu = cand
-            d15 = key - u
-            for e in radj[u]:
-                key2 = d15 + e
-                v = e & 32767
-                if key2 < dbk[v]:
-                    if dbk[v] == infk:
-                        tb.append(v)
-                    dbk[v] = key2
-                    push(hb, key2)
-                    if dfk[v] != infk:
-                        cand = (key2 >> 15) + (dfk[v] >> 15)
-                        if cand < mu:
-                            mu = cand
-    for u in tf:
-        dfk[u] = infk
-    for u in tb:
-        dbk[u] = infk
-    return mu
-
-
-def _build_radj(adj, n):
-    radj = [[] for _ in range(n)]
-    for u in range(n):
-        for e in adj[u]:
-            radj[e & 32767].append((e & ~32767) | u)
-    return radj
-"""
-
-_REUSE_SRC = """
-def _walk_reuse(adj, single, s, targets, pushable, dk, mark, stamp, touched):
-    push = heappush
-    pop = heappop
-    pp = heappushpop
-    infk = INFKEY
-    for t in targets:
-        mark[t] = stamp
-    remaining = len(targets)
-    dk[s] = s
-    touched.append(s)
-    heap = [infk]
-    key = s
-    while True:
-        u = key & 32767
-        if key is dk[u]:
-            pend = None
             while True:
-                if mark[u] == stamp:
+                if mark[u]:
                     remaining -= 1
                     if remaining == 0:
                         return dk
@@ -739,290 +284,783 @@ def _walk_reuse(adj, single, s, targets, pushable, dk, mark, stamp, touched):
                     v = e & 32767
                     key2 = d15 + e
                     if key2 < dk[v]:
-                        if dk[v] == infk:
-                            touched.append(v)
                         dk[v] = key2
                         u = v
                         key = key2
                         continue
+                else:
+                    for e in adj[u]:
+                        v = e & 32767
+                        key2 = d15 + e
+                        if key2 < dk[v]:
+                            dk[v] = key2
+                            if indeg[v] == 1:
+                                stack.append(key2)
+                            elif pend is None or key2 < pend:
+                                if pend is not None:
+                                    push(heap, pend)
+                                pend = key2
+                            else:
+                                push(heap, key2)
+                if stack:
+                    key = stack.pop()
+                    u = key & 32767
+                    continue
+                break
+            if pend is not None:
+                if pend <= heap[0]:
+                    key = pend
+                    pend = None
+                    continue
+                key = pushpop(heap, pend)
+                pend = None
+                continue
+        key = pop(heap)
+        if key is INFKEY:
+            return dk
+"""
+
+_WALK_SRCS = {"ns": _WALK_NS_SRC, "chain": _WALK_CHAIN_SRC, "e": _WALK_E_SRC}
+
+
+def _get_walk(kind):
+    fn = _CACHE.get(kind)
+    if fn is None:
+        ns = {"INFKEY": INFKEY}
+        exec(_WALK_SRCS[kind], ns)
+        fn = ns["walk"]
+        _CACHE[kind] = fn
+    return fn
+
+
+_DIAL_SRC = """
+from _heapq import heappop, heappush
+
+
+def dial_walk(adj, s, targets, sinks, n, maxw):
+    size = maxw + 1
+    buckets = [[] for _ in range(size)]
+    dk = [INFKEY] * n
+    mark = bytearray(n)
+    for t in targets:
+        mark[t] = 1
+    for v in sinks:
+        if not mark[v]:
+            dk[v] = -1
+    remaining = len(targets)
+    dk[s] = s
+    buckets[0].append(s)
+    live = []
+    push = heappush
+    pop = heappop
+    curd = 0
+    idx = 0
+    pending = 1
+    while pending:
+        b = buckets[idx]
+        if not b:
+            steps = 0
+            while not b and steps < 128:
+                curd += 1
+                steps += 1
+                idx += 1
+                if idx == size:
+                    idx = 0
+                b = buckets[idx]
+            if not b:
+                jumped = False
+                while live:
+                    nd = pop(live)
+                    if nd > curd and buckets[nd % size]:
+                        curd = nd
+                        idx = nd % size
+                        b = buckets[idx]
+                        jumped = True
+                        break
+                if not jumped:
                     break
-                for e in adj[u]:
-                    key2 = d15 + e
-                    v = e & 32767
-                    if key2 < dk[v]:
-                        if dk[v] == infk:
-                            touched.append(v)
-                        dk[v] = key2
-                        if pushable[v] or mark[v] == stamp:
+        curk = curd << 15
+        for key in b:
+            u = key & 32767
+            if key is not dk[u]:
+                continue
+            if mark[u]:
+                remaining -= 1
+                if remaining == 0:
+                    return dk
+            for e in adj[u]:
+                v = e & 32767
+                key2 = curk + e
+                if key2 < dk[v]:
+                    dk[v] = key2
+                    w = e >> 15
+                    ni = idx + w
+                    if ni >= size:
+                        ni -= size
+                    nb = buckets[ni]
+                    if not nb and w > 128:
+                        push(live, curd + w)
+                    nb.append(key2)
+                    pending += 1
+        pending -= len(b)
+        del b[:]
+    return dk
+"""
+
+_BIDIR_SRC = """
+from _heapq import heappop, heappush
+
+
+def bidir_pair(adj, radj, s, t, dfk, dbk):
+    if s == t:
+        return 0
+    if not adj[s] or not radj[t]:
+        return -1
+    tf = [s]
+    tb = [t]
+    dfk[s] = s
+    dbk[t] = t
+    hf = [s]
+    hb = [t]
+    mu = INF
+    push = heappush
+    pop = heappop
+    while hf and hb:
+        while hf and hf[0] is not dfk[hf[0] & 32767]:
+            pop(hf)
+        while hb and hb[0] is not dbk[hb[0] & 32767]:
+            pop(hb)
+        if not hf or not hb:
+            break
+        topf = hf[0] >> 15
+        topb = hb[0] >> 15
+        if topf + topb >= mu:
+            break
+        if topf <= topb:
+            key = pop(hf)
+            u = key & 32767
+            d15 = key - u
+            ob = dbk[u]
+            if ob != INFKEY:
+                cand = (d15 >> 15) + (ob >> 15)
+                if cand < mu:
+                    mu = cand
+            for e in adj[u]:
+                v = e & 32767
+                key2 = d15 + e
+                if key2 < dfk[v]:
+                    if dfk[v] is INFKEY:
+                        tf.append(v)
+                    dfk[v] = key2
+                    push(hf, key2)
+                    ob = dbk[v]
+                    if ob != INFKEY:
+                        cand = (key2 >> 15) + (ob >> 15)
+                        if cand < mu:
+                            mu = cand
+        else:
+            key = pop(hb)
+            u = key & 32767
+            d15 = key - u
+            ob = dfk[u]
+            if ob != INFKEY:
+                cand = (d15 >> 15) + (ob >> 15)
+                if cand < mu:
+                    mu = cand
+            for e in radj[u]:
+                v = e & 32767
+                key2 = d15 + e
+                if key2 < dbk[v]:
+                    if dbk[v] is INFKEY:
+                        tb.append(v)
+                    dbk[v] = key2
+                    push(hb, key2)
+                    ob = dfk[v]
+                    if ob != INFKEY:
+                        cand = (key2 >> 15) + (ob >> 15)
+                        if cand < mu:
+                            mu = cand
+    for v in tf:
+        dfk[v] = INFKEY
+    for v in tb:
+        dbk[v] = INFKEY
+    return mu if mu != INF else -1
+"""
+
+_EXT_DISPATCH_SRC = """
+from _heapq import heappop, heappush, heappushpop
+
+
+def walk_all(adj, indeg, single, sinks, src_items, answers, dict_mode, n, get_walk, indeg1, out1):
+    sinks_use = sinks if len(sinks) * len(src_items) <= 200000 else []
+    if indeg1 * 10 >= n * 4:
+        kind = "e"
+    elif out1 * 10 >= n * 3:
+        kind = "chain"
+    else:
+        kind = "ns"
+    wf = get_walk(kind)
+    for s, targets, payload in src_items:
+        if not adj[s]:
+            _noedge(answers, payload, s, dict_mode)
+            continue
+        dk = wf(adj, single, indeg, s, targets, sinks_use, n)
+        _extract(answers, payload, targets, dk, dict_mode)
+"""
+
+_REUSE_SRC = """
+from _heapq import heappop, heappush, heappushpop
+
+
+def reuse_all(adj, single, sinks, src_items, answers, dict_mode, n):
+    is_sink = bytearray(n)
+    for v in sinks:
+        is_sink[v] = 1
+    dk = [INFKEY] * n
+    mark = bytearray(n)
+    touched = []
+    push = heappush
+    pop = heappop
+    pushpop = heappushpop
+    for s, targets, payload in src_items:
+        if not adj[s]:
+            _noedge(answers, payload, s, dict_mode)
+            continue
+        for t in targets:
+            mark[t] = 1
+        remaining = len(targets)
+        dk[s] = s
+        touched.append(s)
+        heap = [INFKEY]
+        key = s
+        pend = None
+        while True:
+            u = key & 32767
+            if key is dk[u]:
+                while True:
+                    if mark[u]:
+                        remaining -= 1
+                        if remaining == 0:
+                            break
+                    d15 = key - u
+                    e = single[u]
+                    if e >= 0:
+                        v = e & 32767
+                        key2 = d15 + e
+                        if key2 < dk[v]:
+                            if dk[v] is INFKEY:
+                                touched.append(v)
+                            dk[v] = key2
+                            if is_sink[v] and not mark[v]:
+                                break
+                            u = v
+                            key = key2
+                            continue
+                        break
+                    for e in adj[u]:
+                        v = e & 32767
+                        key2 = d15 + e
+                        if key2 < dk[v]:
+                            if dk[v] is INFKEY:
+                                touched.append(v)
+                            dk[v] = key2
+                            if is_sink[v] and not mark[v]:
+                                continue
                             if pend is None or key2 < pend:
                                 if pend is not None:
                                     push(heap, pend)
                                 pend = key2
                             else:
                                 push(heap, key2)
+                    break
+                if remaining == 0:
+                    break
+                if pend is not None:
+                    if pend <= heap[0]:
+                        key = pend
+                        pend = None
+                        continue
+                    key = pushpop(heap, pend)
+                    pend = None
+                    continue
+            key = pop(heap)
+            if key is INFKEY:
                 break
-            if pend is not None:
-                key = pp(heap, pend)
-                continue
-        key = pop(heap)
-        if key is infk:
-            break
-    return dk
+        _extract(answers, payload, targets, dk, dict_mode)
+        for v in touched:
+            dk[v] = INFKEY
+        del touched[:]
+        for t in targets:
+            mark[t] = 0
 """
 
 _CONTRACT_SRC = """
-def _contract_gate(adj, indeg, n):
-    cnt = 0
-    for i, au in enumerate(adj):
-        if len(au) == 1 and indeg[i] > 1:
-            cnt += 1
-    if cnt <= 3000:
-        return None
-    return _contract(adj, n)
 
-
-def _contract(adj, n):
-    pradj = [[] for _ in range(n)]
+def contraction_solve(adj, indeg, single, sinks, src_items, answers, dict_mode, n, get_walk, indeg1, out1):
+    outdeg = [len(a) for a in adj]
+    succ = [-1] * n
+    succw = [0] * n
+    for u in range(n):
+        if outdeg[u] == 1:
+            e = adj[u][0]
+            succ[u] = e & 32767
+            succw[u] = e >> 15
+    preds = [[] for _ in range(n)]
     for u in range(n):
         for e in adj[u]:
-            pradj[e & 32767].append(u)
-    c1 = bytearray(n)
-    for i in range(n):
-        if len(adj[i]) == 1:
-            c1[i] = 1
+            preds[e & 32767].append(u)
     internal = bytearray(n)
-    n_internal = 0
-    for i in range(n):
-        if c1[i]:
-            ok = 1
-            for p in pradj[i]:
-                if not c1[p]:
-                    ok = 0
+    icnt = 0
+    for v in range(n):
+        if outdeg[v] == 1 and indeg[v] >= 1:
+            ok = True
+            for p in preds[v]:
+                if outdeg[p] != 1:
+                    ok = False
                     break
             if ok:
-                internal[i] = 1
-                n_internal += 1
-    if n_internal < 4000 or n_internal * 3 < n:
-        return None
-    seg_head = [-1] * n
-    seg_pref = [0] * n
-    seg_exit = [-1] * n
-    seg_exit_pref = [0] * n
-    seg_cyc = [-1] * n
-    seg_id = [-1] * n
-    entries = []
+                internal[v] = 1
+                icnt += 1
+    if icnt < 4000 or icnt * 3 < n:
+        return False
+    seg = [-1] * n
+    seg_exit = []
+    seg_cyc = []
+    seg_entries = []
+    is_cyc_node = bytearray(n)
+    for start in range(n):
+        if not internal[start] or seg[start] >= 0:
+            continue
+        path = []
+        pos = {}
+        cur = start
+        while True:
+            if not internal[cur]:
+                sid = len(seg_exit)
+                for x in path:
+                    seg[x] = sid
+                seg_exit.append(cur)
+                seg_cyc.append(0)
+                seg_entries.append([])
+                break
+            if seg[cur] >= 0:
+                sid = seg[cur]
+                for x in path:
+                    seg[x] = sid
+                break
+            if cur in pos:
+                sid = len(seg_exit)
+                for x in path:
+                    seg[x] = sid
+                seg_exit.append(-1)
+                seg_cyc.append(0)
+                seg_entries.append([])
+                for x in path[pos[cur]:]:
+                    is_cyc_node[x] = 1
+                break
+            pos[cur] = len(path)
+            path.append(cur)
+            cur = succ[cur]
+    nseg = len(seg_exit)
+    members = [[] for _ in range(nseg)]
+    for v in range(n):
+        if internal[v]:
+            members[seg[v]].append(v)
+    down = [0] * n
+    cyc_entry = [-1] * n
+    pref_c = [0] * n
+    tin = [0] * n
+    tout = [0] * n
+    timer = 0
+    for sid in range(nseg):
+        mem = members[sid]
+        children = {}
+        for v in mem:
+            for p in preds[v]:
+                if internal[p] and seg[p] == sid:
+                    children.setdefault(v, []).append(p)
+        ex = seg_exit[sid]
+        if ex >= 0:
+            roots = [v for v in mem if succ[v] == ex]
+            down[ex] = 0
+            tin[ex] = timer
+            timer += 1
+            stack = [[ex, roots, 0]]
+            while stack:
+                frame = stack[-1]
+                node = frame[0]
+                childs = frame[1]
+                if frame[2] < len(childs):
+                    c = childs[frame[2]]
+                    frame[2] += 1
+                    down[c] = down[node] + succw[c]
+                    tin[c] = timer
+                    timer += 1
+                    stack.append([c, children.get(c, []), 0])
+                else:
+                    tout[node] = timer - 1
+                    stack.pop()
+        else:
+            cyc_nodes = [v for v in mem if is_cyc_node[v]]
+            order = []
+            cur = cyc_nodes[0]
+            while True:
+                order.append(cur)
+                cur = succ[cur]
+                if cur == cyc_nodes[0]:
+                    break
+            pref = 0
+            for cn in order:
+                pref_c[cn] = pref
+                pref += succw[cn]
+            seg_cyc[sid] = pref
+            for root in order:
+                down[root] = 0
+                cyc_entry[root] = root
+                tin[root] = timer
+                timer += 1
+                root_childs = [p for p in children.get(root, []) if not is_cyc_node[p]]
+                stack = [[root, root_childs, 0]]
+                while stack:
+                    frame = stack[-1]
+                    node = frame[0]
+                    childs = frame[1]
+                    if frame[2] < len(childs):
+                        c = childs[frame[2]]
+                        frame[2] += 1
+                        down[c] = down[node] + succw[c]
+                        cyc_entry[c] = root
+                        tin[c] = timer
+                        timer += 1
+                        stack.append([c, children.get(c, []), 0])
+                    else:
+                        tout[node] = timer - 1
+                        stack.pop()
     cadj = [[] for _ in range(n)]
-    cindeg = [0] * n
     for u in range(n):
         if internal[u]:
             continue
-        cu = cadj[u]
-        ap = cu.append
         for e in adj[u]:
             v = e & 32767
-            w = e >> 15
             if not internal[v]:
-                ap(e)
-                cindeg[v] += 1
-            elif seg_head[v] == -1:
-                sid = len(entries)
-                entries.append([(u, v, w)])
-                pref = w
-                x = v
-                nodes = []
-                in_walk = {}
-                while internal[x] and seg_head[x] == -1:
-                    seg_head[x] = u
-                    seg_pref[x] = pref
-                    seg_id[x] = sid
-                    in_walk[x] = 1
-                    nodes.append(x)
-                    e2 = adj[x][0]
-                    pref += e2 >> 15
-                    x = e2 & 32767
-                if not internal[x]:
-                    for y in nodes:
-                        seg_exit[y] = x
-                        seg_exit_pref[y] = pref
-                    if x != u:
-                        ap((pref << 15) | x)
-                        cindeg[x] += 1
-                elif x in in_walk:
-                    cyc = pref - seg_pref[x]
-                    for y in nodes:
-                        seg_cyc[y] = cyc
-                        seg_exit[y] = -1
-                else:
-                    ex = seg_exit[x]
-                    entries[seg_id[x]].append((u, x, pref))
-                    if ex >= 0:
-                        ep = pref + seg_exit_pref[x] - seg_pref[x]
-                        for y in nodes:
-                            seg_exit[y] = ex
-                            seg_exit_pref[y] = ep
-                        if ex != u:
-                            ap((ep << 15) | ex)
-                            cindeg[ex] += 1
-                    else:
-                        for y in nodes:
-                            seg_cyc[y] = seg_cyc[x]
-                            seg_exit[y] = -1
+                cadj[u].append(e)
             else:
-                entries[seg_id[v]].append((u, v, w))
-                ex = seg_exit[v]
-                if ex >= 0 and ex != u:
-                    ap((((w + seg_exit_pref[v] - seg_pref[v]) << 15) | ex))
-                    cindeg[ex] += 1
-    if not entries or n_internal < 3 * len(entries):
-        return None
-    csingle = [au[0] if len(au) == 1 and cindeg[au[0] & 32767] == 1 else -1
-               for au in cadj]
-    cpush = bytearray(n)
-    for i, au in enumerate(cadj):
-        if au:
-            cpush[i] = 1
-    return (cadj, csingle, cpush, internal, seg_head, seg_pref, seg_exit,
-            seg_exit_pref, seg_cyc, seg_id, entries)
-
-
-def _search_contracted(cadj, csingle, cpush, internal, seg_head, seg_pref,
-                       seg_exit, seg_exit_pref, seg_cyc, seg_id,
-                       entries, s, targets):
-    push = heappush
-    pop = heappop
-    pp = heappushpop
-    infk = INFKEY
-    dk = [infk] * len(cadj)
-    mark = bytearray(len(cadj))
-    need = 0
-    for t in targets:
-        if internal[t]:
-            if seg_head[t] == -1:
-                continue
-            for (u, v, w) in entries[seg_id[t]]:
-                if not mark[u]:
-                    mark[u] = 1
-                    need += 1
-        elif not mark[t]:
-            mark[t] = 1
-            need += 1
-    remaining = need
-    heap = [infk]
-    dk[s] = s
-    if internal[s]:
-        ex = seg_exit[s]
-        if ex >= 0:
-            key = ((seg_exit_pref[s] - seg_pref[s]) << 15) | ex
-            dk[ex] = key
-        else:
-            key = infk
+                sid = seg[v]
+                seg_entries[sid].append((u, e >> 15, v))
+                ex = seg_exit[sid]
+                if ex >= 0:
+                    cadj[u].append((((e >> 15) + down[v]) << 15) | ex)
+    cindeg = [0] * n
+    for u in range(n):
+        for e in cadj[u]:
+            cindeg[e & 32767] += 1
+    csingle = [-1] * n
+    cindeg1 = 0
+    for u in range(n):
+        if cindeg[u] == 1:
+            cindeg1 += 1
+        if len(cadj[u]) == 1:
+            e = cadj[u][0]
+            if cindeg[e & 32767] == 1:
+                csingle[u] = e
+    csinks = [u for u in range(n) if not cadj[u]]
+    cwalk = get_walk("e" if cindeg1 * 10 >= n * 4 else "chain")
+    if indeg1 * 10 >= n * 4:
+        okind = "e"
+    elif out1 * 10 >= n * 3:
+        okind = "chain"
     else:
-        key = s
-    while key is not infk:
-        u = key & 32767
-        if key is dk[u]:
-            pend = None
-            while True:
-                if mark[u]:
-                    mark[u] = 0
-                    remaining -= 1
-                    if remaining == 0:
-                        pend = -1
-                        break
-                d15 = key - u
-                e = csingle[u]
-                if e >= 0:
-                    v = e & 32767
-                    key2 = d15 + e
-                    if key2 < dk[v]:
-                        dk[v] = key2
-                        u = v
-                        key = key2
-                        continue
-                    break
-                for e in cadj[u]:
-                    key2 = d15 + e
-                    v = e & 32767
-                    if key2 < dk[v]:
-                        dk[v] = key2
-                        if cpush[v] or mark[v]:
-                            if pend is None or key2 < pend:
-                                if pend is not None:
-                                    push(heap, pend)
-                                pend = key2
-                            else:
-                                push(heap, key2)
-                break
-            if pend == -1:
-                break
-            if pend is not None:
-                key = pp(heap, pend)
-                continue
-        key = pop(heap)
-    s_in = internal[s]
-    s_sid = seg_id[s] if s_in else -1
-    for t in targets:
-        if not internal[t] or t == s or seg_head[t] == -1:
+        okind = "ns"
+    owalk = get_walk(okind)
+    sinks_use = sinks if len(sinks) * len(src_items) <= 200000 else []
+
+    def along(v, t):
+        sid = seg[t]
+        if seg_exit[sid] >= 0:
+            if tin[t] <= tin[v] and tout[v] <= tout[t]:
+                return down[v] - down[t]
+            return None
+        if is_cyc_node[t]:
+            total = seg_cyc[sid]
+            if total == 0:
+                return down[v]
+            return down[v] + (pref_c[t] - pref_c[cyc_entry[v]]) % total
+        if tin[t] <= tin[v] and tout[v] <= tout[t]:
+            return down[v] - down[t]
+        return None
+
+    for s, targets, payload in src_items:
+        if not adj[s]:
+            _noedge(answers, payload, s, dict_mode)
             continue
-        best = INF
-        cyc = seg_cyc[t]
-        pt = seg_pref[t]
-        for (u, v, w) in entries[seg_id[t]]:
-            du = dk[u]
-            if du == infk:
-                continue
-            if cyc >= 0:
-                cand = (du >> 15) + w + ((pt - seg_pref[v]) % cyc if cyc else 0)
-            elif pt >= seg_pref[v]:
-                cand = (du >> 15) + w + pt - seg_pref[v]
+        if internal[s]:
+            dk = owalk(adj, single, indeg, s, targets, sinks_use, n)
+            _extract(answers, payload, targets, dk, dict_mode)
+            continue
+        ctargets = set()
+        has_internal = False
+        for t in targets:
+            if not internal[t]:
+                ctargets.add(t)
             else:
+                has_internal = True
+                for u, w, v in seg_entries[seg[t]]:
+                    ctargets.add(u)
+        if ctargets:
+            dkc = cwalk(cadj, csingle, cindeg, s, ctargets, csinks, n)
+        else:
+            dkc = [INFKEY] * n
+        _extract(answers, payload, targets, dkc, dict_mode)
+        if not has_internal:
+            continue
+        idx_map = None
+        if not dict_mode:
+            idx_map = {}
+            for t, i in payload:
+                if internal[t]:
+                    idx_map.setdefault(t, []).append(i)
+        for t in targets:
+            if not internal[t]:
                 continue
-            if cand < best:
-                best = cand
-        if s_in and seg_id[t] == s_sid:
-            if cyc >= 0:
-                cand = (pt - seg_pref[s]) % cyc if cyc else 0
-            elif pt >= seg_pref[s]:
-                cand = pt - seg_pref[s]
-            else:
-                cand = INF
-            if cand < best:
-                best = cand
-        if best != INF:
-            dk[t] = (best << 15) | t
-    return dk
+            best = INF
+            for u, w, v in seg_entries[seg[t]]:
+                du = dkc[u]
+                if du == INFKEY or du < 0:
+                    continue
+                a = along(v, t)
+                if a is not None:
+                    cand = (du >> 15) + w + a
+                    if cand < best:
+                        best = cand
+            if best != INF:
+                if dict_mode:
+                    for i in payload[t]:
+                        answers[i] = best
+                else:
+                    for i in idx_map[t]:
+                        answers[i] = best
+    return True
 """
 
+_EXT_DISPATCH_SRC += """
 
-def _env(name):
-    v = _os.environ.get(name)
-    if v is None:
-        v = _os.environ.get(name.encode())
-    if isinstance(v, bytes):
-        v = v.decode()
-    return v
+def ext_solve(adj, indeg, single, sinks, src_items, answers, dict_mode, n, m, maxw, cnt_chain, get_walk, indeg1, out1):
+    nsrc = len(src_items)
+    if maxw <= 4096 and m >= 15000 and nsrc <= 64:
+        dial_walk = _get_tier("dial")
+        for s, targets, payload in src_items:
+            if not adj[s]:
+                _noedge(answers, payload, s, dict_mode)
+                continue
+            dk = dial_walk(adj, s, targets, sinks, n, maxw)
+            _extract(answers, payload, targets, dk, dict_mode)
+        return answers
+    if nsrc > 32:
+        _get_tier("reuse")(adj, single, sinks, src_items, answers, dict_mode, n)
+        return answers
+    if cnt_chain > 3000 and m >= 20000 and nsrc <= 64:
+        if _get_tier("contract")(adj, indeg, single, sinks, src_items, answers, dict_mode, n, get_walk, indeg1, out1):
+            return answers
+    if n >= 4000:
+        has_small = False
+        for s, targets, payload in src_items:
+            if len(targets) <= 8:
+                has_small = True
+                break
+        if has_small:
+            radj = [[] for _ in range(n)]
+            for u in range(n):
+                for e in adj[u]:
+                    v = e & 32767
+                    radj[v].append((e - v) | u)
+            dfk = [INFKEY] * n
+            dbk = [INFKEY] * n
+            bidir_pair = _get_tier("bidir")
+            sinks_use = sinks if len(sinks) * nsrc <= 200000 else []
+            if indeg1 * 10 >= n * 4:
+                kind = "e"
+            elif out1 * 10 >= n * 3:
+                kind = "chain"
+            else:
+                kind = "ns"
+            wf = None
+            for s, targets, payload in src_items:
+                if not adj[s]:
+                    _noedge(answers, payload, s, dict_mode)
+                    continue
+                if len(targets) <= 8:
+                    res = {}
+                    for t in targets:
+                        res[t] = bidir_pair(adj, radj, s, t, dfk, dbk)
+                    if dict_mode:
+                        for t, idxs in payload.items():
+                            val = res[t]
+                            if val != -1:
+                                for i in idxs:
+                                    answers[i] = val
+                    else:
+                        for t, i in payload:
+                            val = res[t]
+                            if val != -1:
+                                answers[i] = val
+                else:
+                    if wf is None:
+                        wf = get_walk(kind)
+                    dk = wf(adj, single, indeg, s, targets, sinks_use, n)
+                    _extract(answers, payload, targets, dk, dict_mode)
+            return answers
+    walk_all(adj, indeg, single, sinks, src_items, answers, dict_mode, n, get_walk, indeg1, out1)
+    return answers
+"""
+
+_TIER_SRCS = {
+    "dial": (_DIAL_SRC, "dial_walk"),
+    "bidir": (_BIDIR_SRC, "bidir_pair"),
+    "reuse": (_REUSE_SRC, "reuse_all"),
+    "contract": (_CONTRACT_SRC, "contraction_solve"),
+}
+
+
+def _get_tier(name):
+    fn = _CACHE.get(name)
+    if fn is None:
+        src, fname = _TIER_SRCS[name]
+        ns = {"INFKEY": INFKEY, "INF": INF, "_extract": _extract, "_noedge": _noedge}
+        exec(src, ns)
+        fn = ns[fname]
+        _CACHE[name] = fn
+    return fn
+
+
+def _get_ext():
+    fn = _CACHE.get("ext")
+    if fn is None:
+        ns = {"INFKEY": INFKEY, "INF": INF, "_extract": _extract, "_noedge": _noedge, "_get_tier": _get_tier}
+        exec(_EXT_DISPATCH_SRC, ns)
+        fn = ns["ext_solve"]
+        _CACHE["ext"] = fn
+    return fn
+
+
+def solve(data):
+    nums = _parse(data)
+    if len(nums) < 3:
+        return []
+    n = nums[0]
+    m = nums[1]
+    q = nums[2]
+    if q <= 0:
+        return []
+    if n <= 0:
+        return [-1] * q
+    base = 3 + 3 * m
+    dict_mode = q > 20000
+    answers, by = _group(nums, base, q, dict_mode)
+    if len(data) < 8192 and n <= 256:
+        r = _tiny(nums, n, m, q, base, by, answers, dict_mode)
+        if r is not None:
+            return r
+    if m == 0:
+        for s, payload in by.items():
+            _noedge(answers, payload, s, dict_mode)
+        return answers
+    adj = [[] for _ in range(n)]
+    indeg = [0] * n
+    ws = nums[5:base:3]
+    maxw = max(ws) if ws else 0
+    appends = [a.append for a in adj]
+    for u, v, w in zip(nums[3:base:3], nums[4:base:3], ws):
+        appends[u]((w << 15) | v)
+        indeg[v] += 1
+    src_items = []
+    if dict_mode:
+        for s, d in by.items():
+            src_items.append((s, set(d), d))
+    else:
+        for s, lst in by.items():
+            src_items.append((s, {t for t, _i in lst}, lst))
+    single = [-1] * n
+    sinks = []
+    indeg1 = 0
+    out1 = 0
+    cnt_chain = 0
+    for u in range(n):
+        a = adj[u]
+        od = len(a)
+        if od == 0:
+            sinks.append(u)
+        elif od == 1:
+            out1 += 1
+            e = a[0]
+            if indeg[e & 32767] == 1:
+                single[u] = e
+            if indeg[u] > 1:
+                cnt_chain += 1
+        if indeg[u] == 1:
+            indeg1 += 1
+    use_ext = False
+    if maxw <= 4096 and m >= 15000:
+        use_ext = True
+    elif len(src_items) > 32:
+        use_ext = True
+    elif n >= 4000:
+        for _s, targets, _p in src_items:
+            if len(targets) <= 8:
+                use_ext = True
+                break
+        if not use_ext and cnt_chain > 3000 and m >= 20000:
+            use_ext = True
+    elif cnt_chain > 3000 and m >= 20000:
+        use_ext = True
+    if use_ext:
+        return _get_ext()(adj, indeg, single, sinks, src_items, answers, dict_mode, n, m, maxw, cnt_chain, _get_walk, indeg1, out1)
+    sinks_use = sinks if len(sinks) * len(src_items) <= 200000 else []
+    if indeg1 * 10 >= n * 4:
+        kind = "e"
+    elif out1 * 10 >= n * 3:
+        kind = "chain"
+    else:
+        kind = "ns"
+    wf = _get_walk(kind)
+    for s, targets, payload in src_items:
+        if not adj[s]:
+            _noedge(answers, payload, s, dict_mode)
+            continue
+        dk = wf(adj, single, indeg, s, targets, sinks_use, n)
+        _extract(answers, payload, targets, dk, dict_mode)
+    return answers
 
 
 def main():
-    indir = _env("MAKEFUN_INPUT_DIR") or "/input"
-    outdir = _env("MAKEFUN_OUTPUT_DIR") or "/output"
+    env = _os.environ
+    indir = env.get("MAKEFUN_INPUT_DIR") or env.get(b"MAKEFUN_INPUT_DIR") or "/input"
+    outdir = env.get("MAKEFUN_OUTPUT_DIR") or env.get(b"MAKEFUN_OUTPUT_DIR") or "/output"
+    if isinstance(indir, bytes):
+        indir = indir.decode()
+    if isinstance(outdir, bytes):
+        outdir = outdir.decode()
     names = _os.listdir(indir)
     name = names[0]
-    with open(indir + "/" + name, "rb") as f:
+    if isinstance(name, bytes):
+        name = name.decode()
+    inpath = indir + name if indir.endswith("/") else indir + "/" + name
+    with open(inpath, "rb") as f:
         data = f.read()
-    out = ""
-    if data:
-        ans = solve(data)
-        if len(ans) > 64:
-            distinct = set(ans)
-            if len(distinct) * 4 < len(ans):
-                cache = {v: str(v) for v in distinct}
-                out = "\n".join(map(cache.get, ans)) + "\n"
-            else:
-                out = "\n".join(map(str, ans)) + "\n"
+    ans = solve(data) if data else []
+    if len(ans) > 64:
+        distinct = set(ans)
+        if len(distinct) * 4 < len(ans):
+            cmap = {v: str(v) for v in distinct}
+            out = "\n".join(map(cmap.get, ans)) + "\n"
         else:
             out = "\n".join(map(str, ans)) + "\n"
-    outpath = outdir + "/" + (name[:-3] if name.endswith(".in") else name) + ".out"
+    else:
+        out = "\n".join(map(str, ans)) + "\n"
+    if name.endswith(".in"):
+        outname = name[:-3] + ".out"
+    else:
+        outname = name + ".out"
+    outpath = outdir + outname if outdir.endswith("/") else outdir + "/" + outname
     try:
         with open(outpath, "w") as f:
             f.write(out)
@@ -1033,4 +1071,5 @@ def main():
     _os._exit(0)
 
 
-main()
+if __name__ == "__main__":
+    main()
