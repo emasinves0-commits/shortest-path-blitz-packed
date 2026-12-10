@@ -3,32 +3,12 @@ import os
 
 gc.disable()
 
-try:
-    from _heapq import heappop, heappush
-except ImportError:
-    from heapq import heappop, heappush
+from _heapq import heappop, heappush, heappushpop
 
-# Shortest Path Blitz solver.
-#
-# One case per run: /input/<id>.in holds "N M Q", then M directed edges
-# "u v w" (0 <= w <= 10^12), then Q queries "s t". The answer for each
-# query is the exact least total weight of a directed s->t path, or -1.
-#
-# Method: stream the ints once (map + zip over one iterator), building
-# packed adjacency (w << 15 | v; v < 25000 < 2^15) and grouping queries
-# by source. Each source runs one search that stops when every target
-# asked from it is settled: Dial's circular buckets when every weight
-# is small (with a step limit that falls back to the heap search),
-# bidirectional Dijkstra per pair when a large graph asks few targets
-# from a source, otherwise binary-heap Dijkstra. Distances are stored
-# as packed keys (dist << 15 | node) in one list, so the relax step is
-# a single key addition and comparison: relaxing edge e from a node
-# settled with key k pushes k - (k & 32767) + e, exactly the packed
-# key of the improved distance. Each search gets a fresh key list (a
-# C-speed fill beats tracking touched nodes in Python). The Dial and
-# bidirectional tiers live in strings compiled only when a case
-# selects them, so heap-only cases never pay to compile them. All
-# arithmetic is exact Python int, so answers past 2^53 stay exact.
+# Shortest Path Blitz solver: C-scanner parse, packed-key distances,
+# inline-chain Dijkstra with deferred heap swap, lazy Dial buckets,
+# bidirectional and reachability-prune tiers compiled on demand,
+# exact big-integer answers, POSIX _exit after writing output.
 
 INF = 1 << 62
 INFKEY = INF << 15
@@ -37,138 +17,125 @@ BIDIR_MAX_TARGETS = 8
 BIDIR_MIN_N = 4000
 
 
-def _dijkstra(adj, s, targets):
+class _ScanCtx:
+    object_hook = None
+    parse_int = int
+    parse_float = float
+    parse_constant = None
+    strict = True
+    object_pairs_hook = None
+    memo = {}
+
+
+def _parse(data):
+    if len(data) < 8192:
+        return list(map(int, data.split()))
+    try:
+        from _json import make_scanner
+        raw = data.replace(b" ", b",").replace(b"\n", b",")
+        if raw.endswith(b","):
+            raw += b"0]"
+        else:
+            raw += b"]"
+        return make_scanner(_ScanCtx())(("[" + raw.decode()), 0)[0]
+    except Exception:
+        return list(map(int, data.split()))
+
+
+def _dijkstra_walk(adj, single, s, targets):
+    # Chain-walking Dijkstra with a deferred heap swap: the first key
+    # improved while relaxing a node is held back and merged with
+    # heappushpop, so each settle costs one heap swap instead of a
+    # push plus a pop; chain nodes (single[u] >= 0) settle in place.
     push = heappush
     pop = heappop
-    distk = [INFKEY] * len(adj)
+    pp = heappushpop
+    dk = [INFKEY] * len(adj)
     mark = bytearray(len(adj))
     for t in targets:
         mark[t] = 1
     remaining = len(targets)
-    distk[s] = s
-    heap = [s]
+    dk[s] = s
+    heap = []
+    key = s
     while True:
-        try:
-            key = pop(heap)
-        except IndexError:
-            break
         u = key & 32767
-        if key == distk[u]:
-            if mark[u]:
-                remaining -= 1
-                if remaining == 0:
-                    break
-            d15 = key & ~32767
-            for e in adj[u]:
-                key2 = d15 + e
-                if key2 < distk[key2 & 32767]:
-                    distk[key2 & 32767] = key2
-                    push(heap, key2)
-    return distk
-
-
-_WALK_SRC = """
-def _dijkstra_walk(adj, s, targets, indeg):
-    push = heappush
-    pop = heappop
-    distk = [INFKEY] * len(adj)
-    mark = bytearray(len(adj))
-    for t in targets:
-        mark[t] = 1
-    remaining = len(targets)
-    distk[s] = s
-    heap = [s]
-    while True:
-        try:
-            key = pop(heap)
-        except IndexError:
-            break
-        u = key & 32767
-        if key == distk[u]:
+        if key == dk[u]:
+            pend = None
             while True:
                 if mark[u]:
                     remaining -= 1
                     if remaining == 0:
-                        return distk
+                        return dk
                 d15 = key & ~32767
-                au = adj[u]
-                if len(au) == 1:
-                    e = au[0]
-                    key2 = d15 + e
+                e = single[u]
+                if e >= 0:
                     v = e & 32767
-                    if key2 < distk[v]:
-                        distk[v] = key2
-                        if indeg[v] == 1:
-                            u = v
-                            key = key2
-                            continue
-                        push(heap, key2)
+                    key2 = d15 + e
+                    if key2 < dk[v]:
+                        dk[v] = key2
+                        u = v
+                        key = key2
+                        continue
                     break
-                for e in au:
+                for e in adj[u]:
                     key2 = d15 + e
                     v = e & 32767
-                    if key2 < distk[v]:
-                        distk[v] = key2
-                        push(heap, key2)
+                    if key2 < dk[v]:
+                        dk[v] = key2
+                        if pend is None:
+                            pend = key2
+                        else:
+                            push(heap, key2)
                 break
-    return distk
-"""
+            if pend is not None:
+                key = pp(heap, pend) if heap else pend
+                continue
+        if heap:
+            key = pop(heap)
+        else:
+            break
+    return dk
+
 
 _DIAL_SRC = """
 def _dial(adj, s, targets, maxw):
     infk = INFKEY
     size = maxw + 1
     buckets = [[] for _ in range(size)]
-    distk = [infk] * len(adj)
+    dk = [infk] * len(adj)
     mark = bytearray(len(adj))
     for t in targets:
         mark[t] = 1
     remaining = len(targets)
-    distk[s] = s
+    dk[s] = s
     buckets[0].append(s)
-    inq = 1
-    curd = 0
-    bi = 0
-    steps = 0
-    while inq:
-        b = buckets[bi]
-        while not b:
-            curd += 1
-            bi += 1
-            if bi == size:
-                bi = 0
-            steps += 1
-            if steps > 250000:
-                return None
-            b = buckets[bi]
+    live = [0]
+    push = heappush
+    pop = heappop
+    while live:
+        curd = pop(live)
+        b = buckets[curd % size]
         curk = curd << 15
         while b:
             u = b.pop()
-            inq -= 1
-            if distk[u] != curk | u:
+            if dk[u] != curk | u:
                 continue
             if mark[u]:
                 remaining -= 1
                 if remaining == 0:
-                    break
+                    return dk
             for e in adj[u]:
                 key2 = curk + e
                 v = e & 32767
-                if key2 < distk[v]:
-                    distk[v] = key2
-                    nb = bi + (e >> 15)
-                    if nb >= size:
-                        nb -= size
-                    buckets[nb].append(v)
-                    inq += 1
-        if remaining == 0:
-            break
-        curd += 1
-        bi += 1
-        if bi == size:
-            bi = 0
-        steps += 1
-    return distk
+                if key2 < dk[v]:
+                    dk[v] = key2
+                    nd = key2 >> 15
+                    nb = buckets[nd % size]
+                    if not nb:
+                        push(live, nd)
+                    nb.append(v)
+    return dk
 """
 
 _BIDIR_SRC = """
@@ -249,20 +216,99 @@ def _build_radj(adj, n):
     return radj
 """
 
+_PRUNE_SRC = """
+def _reach(radj, targets, n):
+    reach = bytearray(n)
+    stack = []
+    ap = stack.append
+    for t in targets:
+        reach[t] = 1
+        ap(t)
+    pop = stack.pop
+    while stack:
+        x = pop()
+        for p in radj[x]:
+            if not reach[p]:
+                reach[p] = 1
+                ap(p)
+    return reach
+
+
+def _dijkstra_pruned(adj, single, reach, s, targets):
+    push = heappush
+    pop = heappop
+    pp = heappushpop
+    dk = [INFKEY] * len(adj)
+    mark = bytearray(len(adj))
+    for t in targets:
+        mark[t] = 1
+    remaining = len(targets)
+    dk[s] = s
+    heap = []
+    key = s
+    while True:
+        u = key & 32767
+        if key == dk[u]:
+            pend = None
+            while True:
+                if mark[u]:
+                    remaining -= 1
+                    if remaining == 0:
+                        return dk
+                d15 = key & ~32767
+                e = single[u]
+                if e >= 0:
+                    v = e & 32767
+                    if reach[v]:
+                        key2 = d15 + e
+                        if key2 < dk[v]:
+                            dk[v] = key2
+                            u = v
+                            key = key2
+                            continue
+                    break
+                for e in adj[u]:
+                    v = e & 32767
+                    if reach[v]:
+                        key2 = d15 + e
+                        if key2 < dk[v]:
+                            dk[v] = key2
+                            if pend is None:
+                                pend = key2
+                            else:
+                                push(heap, key2)
+                break
+            if pend is not None:
+                key = pp(heap, pend) if heap else pend
+                continue
+        if heap:
+            key = pop(heap)
+        else:
+            break
+    return dk
+"""
+
 
 def solve(data):
-    nums = list(map(int, data.split()))
+    nums = _parse(data)
     n = nums[0]
     m = nums[1]
     q = nums[2]
     base = 3 + 3 * m
     answers = [-1] * q
+    maxw = max(nums[5:base:3]) if m else 0
     adj = [[] for _ in range(n)]
-    maxw = 0
-    for u, v, w in zip(nums[3:base:3], nums[4:base:3], nums[5:base:3]):
-        adj[u].append((w << 15) | v)
-        if w > maxw:
-            maxw = w
+    if maxw <= DIAL_MAX_W:
+        indeg = None
+        for u, v, w in zip(nums[3:base:3], nums[4:base:3], nums[5:base:3]):
+            if u != v:
+                adj[u].append((w << 15) | v)
+    else:
+        indeg = [0] * n
+        for u, v, w in zip(nums[3:base:3], nums[4:base:3], nums[5:base:3]):
+            if u != v:
+                adj[u].append((w << 15) | v)
+                indeg[v] += 1
     by_source = {}
     bget = by_source.get
     for i, (s, t) in enumerate(zip(nums[base::2], nums[base + 1::2])):
@@ -280,32 +326,18 @@ def solve(data):
                     lst.append(i)
     if m == 0 or not by_source:
         return answers
-
     inf = INF
     infk = INFKEY
     use_dial = maxw <= DIAL_MAX_W
+    single = None
     dial = None
     bidir = None
     radj = None
     dfk = None
     dbk = None
-    walk = None
-    indeg = None
-    # Chain-walking pays only on sparse, chain-like graphs (long
-    # indegree-1/outdegree-1 chains): there it settles chain nodes
-    # without heap traffic. On denser graphs the indegree pass and
-    # per-settle length check cost more than the walk saves, so the
-    # density gate keeps those cases on the plain heap search.
-    sparse = m * 5 < n * 8
-    if sparse and not use_dial and not (n >= BIDIR_MIN_N and all(
-            len(t) <= BIDIR_MAX_TARGETS for t in by_source.values())):
-        indeg = [0] * n
-        for lst in adj:
-            for e in lst:
-                indeg[e & 32767] += 1
-        exec(_WALK_SRC, globals())
-        walk = globals()["_dijkstra_walk"]
-
+    prune = None
+    reach_fn = None
+    pradjs = None
     for s, targets in by_source.items():
         if not adj[s]:
             continue
@@ -327,25 +359,31 @@ def solve(data):
             if dial is None:
                 exec(_DIAL_SRC, globals())
                 dial = globals()["_dial"]
-            distk = dial(adj, s, targets, maxw)
-            if distk is None:
-                if walk is None and sparse:
-                    indeg = [0] * n
-                    for lst in adj:
-                        for e in lst:
-                            indeg[e & 32767] += 1
-                    exec(_WALK_SRC, globals())
-                    walk = globals()["_dijkstra_walk"]
-                if walk is not None:
-                    distk = walk(adj, s, targets, indeg)
-                else:
-                    distk = _dijkstra(adj, s, targets)
-        elif walk is not None:
-            distk = walk(adj, s, targets, indeg)
+            dk = dial(adj, s, targets, maxw)
+        elif len(targets) * 16 < n and len(targets) > BIDIR_MAX_TARGETS:
+            if single is None:
+                single = [au[0] if len(au) == 1 and indeg[au[0] & 32767] == 1 else -1
+                          for au in adj]
+            if prune is None:
+                exec(_PRUNE_SRC, globals())
+                prune = globals()["_dijkstra_pruned"]
+                reach_fn = globals()["_reach"]
+                if pradjs is None:
+                    pradjs = [[] for _ in range(n)]
+                    for uu in range(n):
+                        for e in adj[uu]:
+                            pradjs[e & 32767].append(uu)
+            reach = reach_fn(pradjs, targets, n)
+            if not reach[s]:
+                continue
+            dk = prune(adj, single, reach, s, targets)
         else:
-            distk = _dijkstra(adj, s, targets)
+            if single is None:
+                single = [au[0] if len(au) == 1 and indeg[au[0] & 32767] == 1 else -1
+                          for au in adj]
+            dk = _dijkstra_walk(adj, single, s, targets)
         for t, idxs in targets.items():
-            dt = distk[t]
+            dt = dk[t]
             if dt != infk:
                 dt >>= 15
                 for i in idxs:
@@ -363,10 +401,14 @@ def main():
     out = ""
     if data:
         out = "\n".join(map(str, solve(data))) + "\n"
-    os.makedirs(outdir, exist_ok=True)
-    stem = name[:-3] if name.endswith(".in") else name
-    with open(outdir + "/" + stem + ".out", "w") as f:
-        f.write(out)
+    try:
+        with open(outdir + "/" + (name[:-3] if name.endswith(".in") else name) + ".out", "w") as f:
+            f.write(out)
+    except FileNotFoundError:
+        os.makedirs(outdir, exist_ok=True)
+        with open(outdir + "/" + (name[:-3] if name.endswith(".in") else name) + ".out", "w") as f:
+            f.write(out)
+    os._exit(0)
 
 
 main()
